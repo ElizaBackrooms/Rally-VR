@@ -1,0 +1,6 @@
+{
+  "name": "Rally VR — First-Person Table Tennis",
+  "description": "Realistic first-person Three.js VR table tennis game with Magnus spin physics, 10 table, ball, and paddle skins, and 5 dynamic arenas with animated crowds.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

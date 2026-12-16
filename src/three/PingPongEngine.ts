@@ -5,10 +5,12 @@ import { CustomStudioState } from '../game/customStudio';
 import {
   applyPaddleStrike,
   BallPhysicsState,
+  BouncePrediction,
   createInitialBallState,
   launchServe,
   PaddleKinematicState,
   predictBallAtZ,
+  predictSideBounceAndIntercept,
   stepBallPhysics,
   TABLE_CONSTANTS,
 } from '../game/physics';
@@ -119,15 +121,26 @@ export class PingPongEngine {
   private leftHanded = false;
   private vrComfortFov = false;
 
-  // Swing animation & kinematics
+  // Swing animation, input buffering & kinematics
   private swingTimer = 0;
+  private swingBufferTimer = 0;
   private swingIntent: 'normal' | 'topspin' | 'slice' = 'normal';
+  private playerHitCooldown = 0;
+  private incomingPred: BouncePrediction | null = null;
+  private aiIncomingPred: BouncePrediction | null = null;
+  private predRefreshTimer = 0;
   private playerPaddleKin: PaddleKinematicState;
   private aiPaddleKin: PaddleKinematicState;
   private aiTargetPos = new THREE.Vector3(0, TABLE_CONSTANTS.HEIGHT + 0.16, -(TABLE_CONSTANTS.HALF_LENGTH + 0.25));
   private aiSwingTimer = 0;
   private aiReactionTimer = 0;
   private aiErrorOffsetX = 0;
+
+  // Diegetic incoming bounce target ring on player's half
+  private landingRingGroup: THREE.Group;
+  private landingRingOuterMat: THREE.MeshBasicMaterial;
+  private landingRingInnerMat: THREE.MeshBasicMaterial;
+  private landingRingOuter: THREE.Mesh;
 
   // Juice: hitstop, camera trauma, crowd cheer, pooled impact particles
   private hitstopTimer = 0;
@@ -143,10 +156,12 @@ export class PingPongEngine {
   private particles: ParticleSlot[] = [];
   private readonly PARTICLE_COUNT = 36;
 
-  // WebXR state
+  // WebXR state (full 6-DoF velocity, face-normal, and haptics)
   private vrSupported = false;
   private vrActive = false;
   private xrController: THREE.Group | null = null;
+  private xrInputSource: XRInputSource | null = null;
+  private xrVelSmooth = new THREE.Vector3();
 
   // Frame loop management
   private disposed = false;
@@ -159,6 +174,8 @@ export class PingPongEngine {
   // Pre-allocated scratch math objects (zero GC in tick loop)
   private readonly _v1 = new THREE.Vector3();
   private readonly _v2 = new THREE.Vector3();
+  private readonly _v3 = new THREE.Vector3();
+  private readonly _q1 = new THREE.Quaternion();
   private readonly _camTargetPos = new THREE.Vector3();
   private readonly _camTargetLook = new THREE.Vector3();
   private readonly _currentLook = new THREE.Vector3(0, 0.85, -0.2);
@@ -284,6 +301,31 @@ export class PingPongEngine {
     this.opponentRig = buildRealisticOpponentRig(getPaddleSkin('carbon-pro'));
     this.opponentRig.group.position.set(0, 0, -(TABLE_CONSTANTS.HALF_LENGTH + 0.62));
     this.scene.add(this.opponentRig.group, this.opponentRig.paddleAnchor);
+
+    // Subtle diegetic bounce landing target ring on player's side (reads depth effortlessly)
+    this.landingRingGroup = new THREE.Group();
+    const outerRingGeo = new THREE.RingGeometry(0.052, 0.068, 28);
+    outerRingGeo.rotateX(-Math.PI / 2);
+    const innerDotGeo = new THREE.CircleGeometry(0.022, 20);
+    innerDotGeo.rotateX(-Math.PI / 2);
+    this.landingRingOuterMat = new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+    });
+    this.landingRingInnerMat = new THREE.MeshBasicMaterial({
+      color: 0xfef08a,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+    });
+    this.landingRingOuter = new THREE.Mesh(outerRingGeo, this.landingRingOuterMat);
+    const landingRingInner = new THREE.Mesh(innerDotGeo, this.landingRingInnerMat);
+    this.landingRingGroup.add(this.landingRingOuter, landingRingInner);
+    this.landingRingGroup.position.set(0, TABLE_CONSTANTS.HEIGHT + 0.005, 0.7);
+    this.landingRingGroup.visible = false;
+    this.scene.add(this.landingRingGroup);
 
     // Pooled Impact Particles (zero GC)
     const pGeo = new THREE.SphereGeometry(0.012, 6, 5);
@@ -434,53 +476,101 @@ export class PingPongEngine {
   }
 
   /**
-   * Public trigger for player serve or crisp drive swing.
+   * Public trigger for player serve or buffered crisp drive/loop/slice swing.
    */
   public triggerPlayerAction(intent: 'normal' | 'topspin' | 'slice' = 'normal'): void {
     if (this.phase !== 'playing') return;
 
     if (this.rallyPhase === 'serve_wait' && this.match.server === 'player') {
-      const aimX = this.pointerNdc.x * 0.45;
-      const evt = launchServe(this.ball, 'player', aimX, intent);
+      const aimX = this.pointerNdc.x * 0.52;
+      const launchX = THREE.MathUtils.clamp(this.playerPaddleKin.pos.x, -0.58, 0.58);
+      const evt = launchServe(this.ball, 'player', aimX, intent, launchX);
       this.rallyPhase = 'rally';
       this.swingTimer = 0.24;
+      this.swingBufferTimer = 0;
+      this.playerHitCooldown = 0.22;
       this.swingIntent = intent;
+      this.incomingPred = null;
+      this.aiIncomingPred = null;
       this.lastShotSpeedKmh = evt.speedKmh;
       this.lastShotSpinRpm = evt.spinRpm;
       this.spinLabel = intent === 'topspin' ? 'TOPSPIN' : intent === 'slice' ? 'SLICE' : 'SERVE';
       this.sound.playPaddleSwoosh(intent);
       this.sound.playPaddleHit(evt.intensity, evt.spinRpm, evt.speedKmh);
+      this.triggerVrHaptic(0.45, 35);
       this.spawnImpactParticles(evt.pos, 8);
       this.emitHud();
       return;
     }
 
-    // Active rally swing boost: empowers paddle stroke & snaps into nearby incoming ball
+    // Active rally swing: arm a 180ms input buffer so slightly early clicks still connect crisply!
     this.swingTimer = 0.22;
+    this.swingBufferTimer = 0.18;
     this.swingIntent = intent;
     this.sound.playPaddleSwoosh(intent);
 
+    // Try immediate contact if ball is already inside strike envelope
+    this.tryExecuteBufferedPlayerStrike();
+  }
+
+  private tryExecuteBufferedPlayerStrike(): boolean {
     if (
-      this.rallyPhase === 'rally' &&
-      this.ball.active &&
-      this.ball.lastHitBy !== 'player' &&
-      this.ball.vel.z > 0.1
+      this.swingBufferTimer <= 0 ||
+      this.playerHitCooldown > 0 ||
+      this.rallyPhase !== 'rally' ||
+      !this.ball.active ||
+      this.ball.lastHitBy === 'player' ||
+      this.ball.vel.z <= 0.08
     ) {
-      const dx = this.ball.pos.x - this.playerPaddleKin.pos.x;
-      const dy = this.ball.pos.y - this.playerPaddleKin.pos.y;
-      const dz = this.ball.pos.z - this.playerPaddleKin.pos.z;
-      const dist = Math.hypot(dx, dy, dz);
-      // Generous ergonomic sweet-spot window when actively timing a click/Space swing
-      if (dist <= 0.46 && this.ball.pos.z > 0.35 && this.ball.pos.z < 2.2) {
-        const hitEvt = applyPaddleStrike(
-          this.ball,
-          this.playerPaddleKin,
-          1.25,
-          this.pointerNdc.x,
-          intent,
-        );
-        this.onBallHitByPlayer(hitEvt, intent);
-      }
+      return false;
+    }
+
+    // Wait for ball to bounce on player's side first unless it already crossed the baseline
+    if (this.ball.bouncesPlayerSide < 1 && this.ball.pos.z < TABLE_CONSTANTS.HALF_LENGTH + 0.02) {
+      return false;
+    }
+
+    const dx = this.ball.pos.x - this.playerPaddleKin.pos.x;
+    const dy = this.ball.pos.y - this.playerPaddleKin.pos.y;
+    const dz = this.ball.pos.z - this.playerPaddleKin.pos.z;
+    const radialXY = Math.hypot(dx, dy);
+
+    // Ergonomic active-swing sweetspot envelope (feels super crisp without auto-playing from across the table)
+    if (
+      radialXY <= 0.36 &&
+      Math.abs(dz) <= 0.44 &&
+      this.ball.pos.z > 0.42 &&
+      this.ball.pos.z < 2.35
+    ) {
+      // Snap paddle smoothly toward ball contact point for realistic visual strike lock
+      this.playerPaddleKin.pos.x = THREE.MathUtils.lerp(this.playerPaddleKin.pos.x, this.ball.pos.x, 0.55);
+      this.playerPaddleKin.pos.y = THREE.MathUtils.lerp(this.playerPaddleKin.pos.y, this.ball.pos.y, 0.55);
+      this.playerPaddleKin.pos.z = Math.max(this.ball.pos.z + 0.03, Math.min(this.playerPaddleKin.pos.z, this.ball.pos.z + 0.08));
+
+      const swingPower = this.swingIntent === 'topspin' ? 1.38 : this.swingIntent === 'slice' ? 0.65 : 1.18;
+      const hitEvt = applyPaddleStrike(
+        this.ball,
+        this.playerPaddleKin,
+        swingPower,
+        this.pointerNdc.x * 0.9,
+        this.swingIntent,
+      );
+      this.swingBufferTimer = 0;
+      this.playerHitCooldown = 0.18;
+      this.onBallHitByPlayer(hitEvt, this.swingIntent);
+      return true;
+    }
+    return false;
+  }
+
+  private triggerVrHaptic(intensity: number, durationMs: number): void {
+    if (!this.vrActive || !this.xrInputSource?.gamepad) return;
+    const gp = this.xrInputSource.gamepad as Gamepad & {
+      hapticActuators?: { pulse?: (value: number, duration: number) => Promise<boolean> }[];
+    };
+    const actuator = gp.hapticActuators?.[0];
+    if (actuator && typeof actuator.pulse === 'function') {
+      actuator.pulse(Math.min(1, Math.max(0.1, intensity)), durationMs).catch(() => {});
     }
   }
 
@@ -493,6 +583,12 @@ export class PingPongEngine {
     this.playerFootZ = 0;
     this.cheerEnergy = 0.25;
     document.body.dataset.state = 'playing';
+    // Snap immediately into centered first-person baseline stance so serve & rally start crisp with zero camera sweep delay
+    if (!this.vrActive) {
+      this.camera.position.set(0, 1.62, TABLE_CONSTANTS.HALF_LENGTH + 0.94);
+      this._currentLook.set(0, 0.86, -0.22);
+      this.camera.lookAt(this._currentLook);
+    }
     this.setupServeReady();
     this.arenaBuild.updateScoreboard(0, 0, 0, 0);
     this.sound.playMatchStart();
@@ -545,14 +641,22 @@ export class PingPongEngine {
       this.cameraRig.position.set(0, 0, TABLE_CONSTANTS.HALF_LENGTH + 0.65);
 
       const controller = this.renderer.xr.getController(0);
+      controller.addEventListener('connected', (event: { data?: XRInputSource }) => {
+        if (event.data) this.xrInputSource = event.data;
+      });
+      controller.addEventListener('disconnected', () => {
+        this.xrInputSource = null;
+      });
       controller.addEventListener('selectstart', () => {
         this.triggerPlayerAction('topspin');
       });
       this.cameraRig.add(controller);
       this.xrController = controller;
+      this.xrVelSmooth.set(0, 0, 0);
 
       session.addEventListener('end', () => {
         this.vrActive = false;
+        this.xrInputSource = null;
         this.cameraRig.position.set(0, 0, 0);
         if (this.xrController) {
           this.cameraRig.remove(this.xrController);
@@ -646,7 +750,12 @@ export class PingPongEngine {
     this.ball = createInitialBallState();
     this.ballRig.resetTrail();
     this.rallyPhase = 'serve_wait';
-    this.phaseTimer = this.match.server === 'ai' ? 0.95 : 0;
+    this.swingBufferTimer = 0;
+    this.playerHitCooldown = 0;
+    this.incomingPred = null;
+    this.aiIncomingPred = null;
+    this.landingRingGroup.visible = false;
+    this.phaseTimer = this.match.server === 'ai' ? 0.9 : 0;
 
     if (this.match.server === 'player') {
       this.ball.pos = {
@@ -733,25 +842,34 @@ export class PingPongEngine {
             : 'DRIVE';
 
     this.sound.playPaddleHit(evt.intensity, evt.spinRpm, evt.speedKmh);
-    this.spawnImpactParticles(evt.pos, evt.speedKmh > 52 ? 12 : 5);
+    this.triggerVrHaptic(Math.max(0.3, evt.intensity), 42);
+    this.spawnImpactParticles(evt.pos, evt.speedKmh > 52 ? 12 : 6);
+    this.incomingPred = null;
+    this.aiIncomingPred = null;
+    this.landingRingGroup.visible = false;
 
     if (evt.speedKmh > 54) {
       this.hitstopTimer = 0.032;
-      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.35);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.32);
       this.cheerEnergy = Math.min(1, this.cheerEnergy + 0.25);
       this.sound.playCrowdGasp();
     } else if (this.match.rallyCount >= 6 && this.match.rallyCount % 4 === 0) {
       this.sound.playCrowdGasp();
     }
 
-    // Prepare AI reaction & slight human error variance
+    // Prepare AI reaction & realistic human error variance (zero unforced errors in Practice Rally sparring)
     const cfg = getDifficultyConfig(this.match.difficulty);
-    this.aiReactionTimer = cfg.aiReactionDelay;
-    const isHardShot = evt.speedKmh > 48 || Math.abs(evt.pos.x) > 0.52;
-    this.aiErrorOffsetX =
-      Math.random() < (isHardShot ? cfg.aiErrorRate * 1.8 : cfg.aiErrorRate)
-        ? (Math.random() > 0.5 ? 1 : -1) * 0.32
-        : 0;
+    if (this.match.mode === 'practice') {
+      this.aiReactionTimer = Math.min(0.06, cfg.aiReactionDelay);
+      this.aiErrorOffsetX = 0;
+    } else {
+      this.aiReactionTimer = cfg.aiReactionDelay;
+      const isHardShot = evt.speedKmh > 50 || Math.abs(evt.pos.x) > 0.54;
+      this.aiErrorOffsetX =
+        Math.random() < (isHardShot ? cfg.aiErrorRate * 1.65 : cfg.aiErrorRate)
+          ? (Math.random() > 0.5 ? 1 : -1) * 0.30
+          : 0;
+    }
 
     this.emitHud();
   }
@@ -812,26 +930,71 @@ export class PingPongEngine {
 
     if (this.vrActive && this.xrController) {
       this.xrController.getWorldPosition(this._v1);
+      this.xrController.getWorldQuaternion(this._q1);
+
+      const invDt = dt > 0.0001 ? 1 / dt : 90;
+      const rawVx = (this._v1.x - this.playerPaddleKin.prevPos.x) * invDt;
+      const rawVy = (this._v1.y - this.playerPaddleKin.prevPos.y) * invDt;
+      const rawVz = (this._v1.z - this.playerPaddleKin.prevPos.z) * invDt;
+      const velAlpha = 1 - Math.exp(-32 * dt);
+      this.xrVelSmooth.x = THREE.MathUtils.lerp(this.xrVelSmooth.x, rawVx, velAlpha);
+      this.xrVelSmooth.y = THREE.MathUtils.lerp(this.xrVelSmooth.y, rawVy, velAlpha);
+      this.xrVelSmooth.z = THREE.MathUtils.lerp(this.xrVelSmooth.z, rawVz, velAlpha);
+
       this.playerPaddleKin.pos.x = this._v1.x;
       this.playerPaddleKin.pos.y = this._v1.y;
       this.playerPaddleKin.pos.z = this._v1.z;
+      this.playerPaddleKin.vel.x = this.xrVelSmooth.x;
+      this.playerPaddleKin.vel.y = this.xrVelSmooth.y;
+      this.playerPaddleKin.vel.z = this.xrVelSmooth.z;
+
+      // Compute true 3D paddle face normal (auto-select forehand/backhand face pointing toward opponent -Z)
+      this._v3.set(0, 0, -1).applyQuaternion(this._q1).normalize();
+      if (this._v3.z > 0) this._v3.negate();
+      this.playerPaddleKin.normal.x = this._v3.x;
+      this.playerPaddleKin.normal.y = this._v3.y;
+      this.playerPaddleKin.normal.z = this._v3.z;
+
       this.playerPaddleRig.group.position.copy(this._v1);
-      this.playerPaddleRig.group.quaternion.copy(this.xrController.quaternion);
+      this.playerPaddleRig.group.quaternion.copy(this._q1);
     } else if (this.phase === 'playing') {
-      // Smooth 1:1 VR-hand mouse tracking mapped ergonomically across the player's reach
-      const targetX = this.playerFootX + this.pointerNdc.x * 0.92;
-      const targetY = TABLE_CONSTANTS.HEIGHT + 0.28 + this.pointerNdc.y * 0.38;
+      // Smooth 1:1 mouse hand tracking with adaptive ergonomic Z-depth reach for short drops & deep drives
+      const targetX = this.playerFootX + this.pointerNdc.x * 0.96;
+      let targetY = TABLE_CONSTANTS.HEIGHT + 0.27 + this.pointerNdc.y * 0.40;
+      let baseZ = TABLE_CONSTANTS.HALF_LENGTH + 0.16 + this.playerFootZ;
 
-      // Subtle forward lunge when swinging or when ball is approaching player's hitting zone
+      const ballApproaching =
+        this.rallyPhase === 'rally' &&
+        this.ball.active &&
+        this.ball.lastHitBy !== 'player' &&
+        this.ball.vel.z > 0.12;
+
+      if (ballApproaching && this.incomingPred) {
+        // Ergonomically adjust Z reach so player naturally steps into short balls & back for deep loops
+        const desiredContactZ = THREE.MathUtils.clamp(
+          this.incomingPred.contactPos.z,
+          TABLE_CONSTANTS.HALF_LENGTH - 0.28,
+          TABLE_CONSTANTS.HALF_LENGTH + 0.42,
+        );
+        baseZ = THREE.MathUtils.lerp(baseZ, desiredContactZ + this.playerFootZ * 0.65, 0.72);
+        // Subtle 22% vertical depth perspective assist toward rebound height (full manual control retained)
+        const desiredY = THREE.MathUtils.clamp(
+          this.incomingPred.contactPos.y,
+          TABLE_CONSTANTS.HEIGHT + 0.08,
+          TABLE_CONSTANTS.HEIGHT + 0.62,
+        );
+        targetY = THREE.MathUtils.lerp(targetY, desiredY, 0.22);
+      }
+
+      // Crisp forward lunge when actively swinging
       const swingForward = this.swingTimer > 0 ? Math.sin((this.swingTimer / 0.22) * Math.PI) * 0.24 : 0;
-      const baseZ = TABLE_CONSTANTS.HALF_LENGTH + 0.18 + this.playerFootZ;
-      const targetZ = baseZ - swingForward - Math.max(0, this.pointerNdc.y) * 0.14;
+      const targetZ = baseZ - swingForward - Math.max(0, this.pointerNdc.y) * 0.10;
 
-      const dampK = 1 - Math.exp(-26 * dt);
+      const dampK = 1 - Math.exp(-30 * dt);
       this.playerPaddleKin.pos.x = THREE.MathUtils.lerp(this.playerPaddleKin.pos.x, targetX, dampK);
       this.playerPaddleKin.pos.y = THREE.MathUtils.lerp(
         this.playerPaddleKin.pos.y,
-        Math.max(TABLE_CONSTANTS.HEIGHT + 0.06, targetY),
+        Math.max(TABLE_CONSTANTS.HEIGHT + 0.055, targetY),
         dampK,
       );
       this.playerPaddleKin.pos.z = THREE.MathUtils.lerp(this.playerPaddleKin.pos.z, targetZ, dampK);
@@ -847,10 +1010,10 @@ export class PingPongEngine {
       const relX = (this.playerPaddleKin.pos.x - this.playerFootX) * handSign;
       const backhandBlend = THREE.MathUtils.smoothstep(-relX, -0.15, 0.28);
 
-      const yaw = THREE.MathUtils.lerp(-0.22 * handSign, 0.28 * handSign, backhandBlend) - this.pointerNdc.x * 0.16;
+      const yaw = THREE.MathUtils.lerp(-0.22 * handSign, 0.28 * handSign, backhandBlend) - this.pointerNdc.x * 0.18;
       const swingPitch =
         this.swingTimer > 0
-          ? (this.swingIntent === 'slice' ? 0.48 : -0.34) * Math.sin((this.swingTimer / 0.22) * Math.PI)
+          ? (this.swingIntent === 'slice' ? 0.50 : -0.36) * Math.sin((this.swingTimer / 0.22) * Math.PI)
           : -0.1;
       const roll = THREE.MathUtils.lerp(-0.55 * handSign, 0.65 * handSign, backhandBlend);
 
@@ -860,7 +1023,18 @@ export class PingPongEngine {
         this.playerPaddleKin.pos.z,
       );
       this.playerPaddleRig.group.rotation.set(swingPitch, yaw, roll);
-      this.playerPaddleRig.setSwingGlow(this.swingTimer > 0 ? this.swingTimer / 0.22 : 0);
+
+      // Subtle sweetspot rim pulse when incoming ball enters prime hitting window
+      let readyGlow = 0;
+      if (ballApproaching && this.ball.bouncesPlayerSide >= 1 && this.ball.pos.z > 0.55) {
+        const dHit = Math.hypot(
+          this.ball.pos.x - this.playerPaddleKin.pos.x,
+          this.ball.pos.y - this.playerPaddleKin.pos.y,
+          this.ball.pos.z - this.playerPaddleKin.pos.z,
+        );
+        readyGlow = THREE.MathUtils.clamp(1 - dHit / 0.55, 0, 0.55);
+      }
+      this.playerPaddleRig.setSwingGlow(Math.max(readyGlow, this.swingTimer > 0 ? this.swingTimer / 0.22 : 0));
 
       // Forward face normal
       this.playerPaddleKin.normal.x = Math.sin(yaw) * 0.45;
@@ -888,10 +1062,17 @@ export class PingPongEngine {
     if (this.swingTimer > 0) {
       this.swingTimer = Math.max(0, this.swingTimer - dt);
     }
+    if (this.swingBufferTimer > 0) {
+      this.swingBufferTimer = Math.max(0, this.swingBufferTimer - dt);
+    }
+    if (this.playerHitCooldown > 0) {
+      this.playerHitCooldown = Math.max(0, this.playerHitCooldown - dt);
+    }
   }
 
   private updateAiOpponent(dt: number): void {
     const cfg = getDifficultyConfig(this.match.difficulty);
+    const isPractice = this.match.mode === 'practice';
     this.aiPaddleKin.prevPos.x = this.aiPaddleKin.pos.x;
     this.aiPaddleKin.prevPos.y = this.aiPaddleKin.pos.y;
     this.aiPaddleKin.prevPos.z = this.aiPaddleKin.pos.z;
@@ -900,14 +1081,29 @@ export class PingPongEngine {
       if (this.aiReactionTimer > 0) {
         this.aiReactionTimer -= dt;
       } else {
-        const hitPlaneZ = -(TABLE_CONSTANTS.HALF_LENGTH + 0.22);
-        const predicted = predictBallAtZ(this.ball, hitPlaneZ, 1.3);
-        if (predicted) {
-          this.aiTargetPos.set(
-            THREE.MathUtils.clamp(predicted.x + this.aiErrorOffsetX, -1.18, 1.18),
-            THREE.MathUtils.clamp(predicted.y, TABLE_CONSTANTS.HEIGHT + 0.08, TABLE_CONSTANTS.HEIGHT + 0.72),
-            hitPlaneZ,
+        const pred = this.aiIncomingPred ?? predictSideBounceAndIntercept(this.ball, 'ai');
+        if (pred) {
+          this.aiIncomingPred = pred;
+          const interceptZ = THREE.MathUtils.clamp(
+            pred.contactPos.z,
+            -(TABLE_CONSTANTS.HALF_LENGTH + 0.48),
+            -(TABLE_CONSTANTS.HALF_LENGTH - 0.46),
           );
+          this.aiTargetPos.set(
+            THREE.MathUtils.clamp(pred.contactPos.x + this.aiErrorOffsetX, -1.24, 1.24),
+            THREE.MathUtils.clamp(pred.contactPos.y, TABLE_CONSTANTS.HEIGHT + 0.08, TABLE_CONSTANTS.HEIGHT + 0.72),
+            interceptZ,
+          );
+        } else {
+          const hitPlaneZ = -(TABLE_CONSTANTS.HALF_LENGTH + 0.22);
+          const predicted = predictBallAtZ(this.ball, hitPlaneZ, 1.3);
+          if (predicted) {
+            this.aiTargetPos.set(
+              THREE.MathUtils.clamp(predicted.x + this.aiErrorOffsetX, -1.22, 1.22),
+              THREE.MathUtils.clamp(predicted.y, TABLE_CONSTANTS.HEIGHT + 0.08, TABLE_CONSTANTS.HEIGHT + 0.72),
+              hitPlaneZ,
+            );
+          }
         }
       }
     } else {
@@ -915,11 +1111,12 @@ export class PingPongEngine {
       this.aiTargetPos.set(
         Math.sin(this.elapsed * 1.4) * 0.12,
         TABLE_CONSTANTS.HEIGHT + 0.2,
-        -(TABLE_CONSTANTS.HALF_LENGTH + 0.28),
+        -(TABLE_CONSTANTS.HALF_LENGTH + 0.26),
       );
     }
 
-    const maxStep = cfg.aiSpeed * dt;
+    const effectiveAiSpeed = isPractice ? Math.max(5.2, cfg.aiSpeed) : cfg.aiSpeed;
+    const maxStep = effectiveAiSpeed * dt;
     const dx = this.aiTargetPos.x - this.aiPaddleKin.pos.x;
     const dy = this.aiTargetPos.y - this.aiPaddleKin.pos.y;
     const dz = this.aiTargetPos.z - this.aiPaddleKin.pos.z;
@@ -970,6 +1167,7 @@ export class PingPongEngine {
     }
 
     // Active AI ball strike when ball enters AI hitting zone after bouncing on AI half
+    // Supports BOTH short dropshots (z ~ -0.9m) and deep power loops (z ~ -2.0m)!
     if (
       this.phase === 'playing' &&
       this.rallyPhase === 'rally' &&
@@ -977,31 +1175,41 @@ export class PingPongEngine {
       this.ball.lastHitBy === 'player' &&
       this.ball.vel.z < -0.1 &&
       this.ball.bouncesAiSide >= 1 &&
-      this.ball.pos.z <= -(TABLE_CONSTANTS.HALF_LENGTH - 0.08) &&
-      this.ball.pos.z >= -(TABLE_CONSTANTS.HALF_LENGTH + 0.65)
+      this.ball.pos.z <= -0.78 &&
+      this.ball.pos.z >= -(TABLE_CONSTANTS.HALF_LENGTH + 0.85)
     ) {
-      const reachDist = Math.hypot(
+      const reachXY = Math.hypot(
         this.ball.pos.x - this.aiPaddleKin.pos.x,
         this.ball.pos.y - this.aiPaddleKin.pos.y,
       );
-      if (reachDist <= 0.26) {
-        const aimSide = (Math.random() - 0.5) * 2 * cfg.aiAngleSpread;
-        const spinChoice: 'normal' | 'topspin' | 'slice' =
-          Math.random() < cfg.aiSpinVariety
+      const reachZ = Math.abs(this.ball.pos.z - this.aiPaddleKin.pos.z);
+      const maxReachXY = isPractice ? 0.36 : 0.30;
+
+      if (reachXY <= maxReachXY && reachZ <= 0.32) {
+        const spread = isPractice ? 0.44 : cfg.aiAngleSpread;
+        const aimSide = (Math.random() - 0.5) * 2 * spread;
+        const spinChoice: 'normal' | 'topspin' | 'slice' = isPractice
+          ? Math.random() < 0.35
+            ? 'topspin'
+            : 'normal'
+          : Math.random() < cfg.aiSpinVariety
             ? Math.random() > 0.35
               ? 'topspin'
               : 'slice'
             : 'normal';
 
-        this.aiPaddleKin.vel.z = 1.6 + cfg.aiReturnPower * 2.4;
+        const power = isPractice ? 0.44 : cfg.aiReturnPower;
+        this.aiPaddleKin.vel.z = 1.45 + power * 2.25;
         const evt = applyPaddleStrike(
           this.ball,
           this.aiPaddleKin,
-          cfg.aiReturnPower * 1.1,
+          power * 1.05,
           aimSide,
           spinChoice,
         );
         this.aiSwingTimer = 0.24;
+        this.aiIncomingPred = null;
+        this.incomingPred = predictSideBounceAndIntercept(this.ball, 'player');
         this.match.rallyCount += 1;
         this.lastShotSpeedKmh = evt.speedKmh;
         this.lastShotSpinRpm = evt.spinRpm;
@@ -1142,11 +1350,11 @@ export class PingPongEngine {
 
     if (this.rallyPhase === 'serve_wait') {
       if (this.match.server === 'player') {
-        // Ball hovers crisply over player's serving side clearly visible inside 1st-person view
+        // Ball hovers right in front of the player's paddle so clicking/pressing Space visibly strikes it cleanly!
         const handSign = this.leftHanded ? -1 : 1;
-        this.ball.pos.x = this.playerFootX - 0.16 * handSign + this.pointerNdc.x * 0.22;
-        this.ball.pos.y = TABLE_CONSTANTS.HEIGHT + 0.26 + Math.sin(this.elapsed * 4) * 0.015;
-        this.ball.pos.z = TABLE_CONSTANTS.HALF_LENGTH - 0.04 + this.playerFootZ * 0.3;
+        this.ball.pos.x = THREE.MathUtils.clamp(this.playerPaddleKin.pos.x - 0.05 * handSign, -0.56, 0.56);
+        this.ball.pos.y = Math.max(TABLE_CONSTANTS.HEIGHT + 0.22, this.playerPaddleKin.pos.y + 0.02) + Math.sin(this.elapsed * 4.5) * 0.015;
+        this.ball.pos.z = Math.min(TABLE_CONSTANTS.HALF_LENGTH + 0.12, this.playerPaddleKin.pos.z - 0.08);
       } else {
         // AI serve countdown
         this.ball.pos.x = -0.22;
@@ -1154,10 +1362,11 @@ export class PingPongEngine {
         this.ball.pos.z = -(TABLE_CONSTANTS.HALF_LENGTH + 0.14);
         this.phaseTimer -= dt;
         if (this.phaseTimer <= 0) {
-          const aimX = (Math.random() - 0.5) * 0.72;
+          const aimX = (Math.random() - 0.5) * 0.66;
           const evt = launchServe(this.ball, 'ai', aimX, 'normal');
           this.rallyPhase = 'rally';
           this.aiSwingTimer = 0.24;
+          this.incomingPred = predictSideBounceAndIntercept(this.ball, 'player');
           this.sound.playPaddleHit(evt.intensity, evt.spinRpm);
           this.emitHud();
         }
@@ -1166,13 +1375,27 @@ export class PingPongEngine {
       return;
     }
 
-    // Active Rally Physics Sub-step
+    // Periodically refresh incoming bounce prediction & diegetic landing target ring
+    this.predRefreshTimer -= dt;
+    if (this.predRefreshTimer <= 0) {
+      this.predRefreshTimer = 0.05;
+      if (this.ball.active && this.ball.lastHitBy !== 'player' && this.ball.vel.z > 0.12) {
+        this.incomingPred = predictSideBounceAndIntercept(this.ball, 'player');
+      } else if (this.ball.lastHitBy === 'player') {
+        this.incomingPred = null;
+      }
+    }
+
+    // Check buffered active player swing before passive physics substeps
+    this.tryExecuteBufferedPlayerStrike();
+
+    // Active Rally Physics Sub-step (12-substep continuous swept paddle & table collision)
     const events = stepBallPhysics(
       this.ball,
       dt,
-      this.playerPaddleKin,
+      this.playerHitCooldown <= 0 ? this.playerPaddleKin : null,
       null, // AI strikes cleanly through dedicated AI decision window
-      10,
+      12,
     );
 
     for (const ev of events) {
@@ -1180,6 +1403,9 @@ export class PingPongEngine {
         this.sound.playTableBounce(ev.intensity, ev.type === 'table_edge');
         if (ev.type === 'table_edge') {
           this.spawnImpactParticles(ev.pos, 6);
+        }
+        if (ev.type === 'table_bounce_player') {
+          this.landingRingGroup.visible = false;
         }
         // Check double bounce fault
         if (this.ball.bouncesPlayerSide >= 2 && !(this.ball.isServeShot && this.ball.lastHitBy === 'player')) {
@@ -1195,10 +1421,16 @@ export class PingPongEngine {
       } else if (ev.type === 'net_clip') {
         this.sound.playNetHit(true);
         this.spawnImpactParticles(ev.pos, 5);
+        // Re-predict bounce after net clip slows the ball down!
+        this.incomingPred = predictSideBounceAndIntercept(this.ball, 'player');
+        this.aiIncomingPred = predictSideBounceAndIntercept(this.ball, 'ai');
       } else if (ev.type === 'net_hit') {
         this.sound.playNetHit(false);
         this.spawnImpactParticles(ev.pos, 4);
       } else if (ev.type === 'paddle_hit_player') {
+        this.playerHitCooldown = 0.18;
+        this.swingBufferTimer = 0;
+        this.swingTimer = Math.max(this.swingTimer, 0.16);
         this.onBallHitByPlayer(ev, this.swingIntent);
       } else if (ev.type === 'floor_hit' || ev.type === 'out_of_bounds') {
         if (ev.type === 'floor_hit') {
@@ -1208,6 +1440,32 @@ export class PingPongEngine {
         this.finishPoint(res.winner, res.reason);
         break;
       }
+    }
+
+    // Update diegetic bounce target ring (visible only while opponent ball is approaching before its bounce on player half)
+    if (
+      this.ball.active &&
+      this.ball.lastHitBy !== 'player' &&
+      this.ball.vel.z > 0.15 &&
+      this.ball.bouncesPlayerSide === 0 &&
+      this.incomingPred &&
+      this.incomingPred.bouncePos.z >= 0.04 &&
+      this.incomingPred.bouncePos.z <= TABLE_CONSTANTS.HALF_LENGTH &&
+      Math.abs(this.incomingPred.bouncePos.x) <= TABLE_CONSTANTS.HALF_WIDTH
+    ) {
+      this.landingRingGroup.visible = true;
+      this.landingRingGroup.position.set(
+        this.incomingPred.bouncePos.x,
+        TABLE_CONSTANTS.HEIGHT + 0.005,
+        this.incomingPred.bouncePos.z,
+      );
+      const urgency = THREE.MathUtils.clamp(1 - this.incomingPred.timeToBounce / 0.75, 0, 1);
+      const ringScale = THREE.MathUtils.lerp(1.45, 0.72, urgency);
+      this.landingRingOuter.scale.setScalar(ringScale);
+      this.landingRingOuterMat.opacity = 0.28 + urgency * 0.52;
+      this.landingRingInnerMat.opacity = 0.22 + urgency * 0.45;
+    } else {
+      this.landingRingGroup.visible = false;
     }
 
     // Spin ball visual mesh by angular velocity
@@ -1341,6 +1599,13 @@ export class PingPongEngine {
     this.arenaBuild.dispose();
     this.particleMesh.geometry.dispose();
     (this.particleMesh.material as THREE.Material).dispose();
+    this.landingRingGroup.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        obj.geometry.dispose();
+      }
+    });
+    this.landingRingOuterMat.dispose();
+    this.landingRingInnerMat.dispose();
     this.sound.dispose();
 
     if (this.scene.environment) {

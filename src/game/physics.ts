@@ -1,6 +1,7 @@
 /**
  * Pure, decoupled 3D table tennis physics engine with Magnus spin aerodynamics,
- * tangential bounce spin-coupling, net let/clip dynamics, and paddle strike kinematics.
+ * tangential bounce spin-coupling, net let/clip dynamics, drag-compensated
+ * ballistic strike calibration, and continuous swept paddle collision.
  * All dimensions are in regulation ITTF meters.
  */
 
@@ -21,7 +22,7 @@ export const TABLE_CONSTANTS = {
   NET_HALF_WIDTH: 0.915,
   NET_TOP_Y: 0.76 + 0.1525, // 0.9125m
   BALL_RADIUS: 0.02, // 40mm ITTF ball
-  PADDLE_RADIUS: 0.088, // Slightly forgiving real-scale rubber head for crisp VR/mouse feel
+  PADDLE_RADIUS: 0.092, // Ergonomic real-scale rubber blade head for crisp VR/mouse feel
   GRAVITY: 9.81,
   AIR_DRAG: 0.145, // Quadratic air resistance coefficient for 2.7g 40mm ball
   MAGNUS_COEFF: 0.0022, // Magnus force scaling for ω × v
@@ -76,6 +77,13 @@ export interface PhysicsEvent {
   spinRpm: number;
 }
 
+export interface BouncePrediction {
+  bouncePos: Vec3;
+  contactPos: Vec3;
+  timeToBounce: number;
+  timeToContact: number;
+}
+
 export function createInitialBallState(): BallPhysicsState {
   return {
     pos: { x: 0.22, y: TABLE_CONSTANTS.HEIGHT + 0.24, z: TABLE_CONSTANTS.HALF_LENGTH + 0.22 },
@@ -114,10 +122,8 @@ export function computeAerodynamicAcceleration(vel: Vec3, spin: Vec3): Vec3 {
   const azDrag = dragScale * vel.z;
 
   // Magnus force proportional to (spin × velocity)
-  // Note: If ball travels toward -Z (vz < 0) with topspin (spin.x < 0):
-  // (ω × v)_y = ω_z * v_x - ω_x * v_z = 0 - (neg)*(neg) = NEGATIVE (downward dip!)
-  // If ball travels toward -Z (vz < 0) with backspin (spin.x > 0):
-  // (ω × v)_y = -(pos)*(neg) = POSITIVE (upward float!)
+  // Moving toward -Z (vz < 0) with topspin (spin.x < 0): (ω × v)_y = -ω_x * v_z < 0 (downward dip)
+  // Moving toward -Z (vz < 0) with backspin (spin.x > 0): (ω × v)_y = -ω_x * v_z > 0 (upward float)
   const mx = spin.y * vel.z - spin.z * vel.y;
   const my = spin.z * vel.x - spin.x * vel.z;
   const mz = spin.x * vel.y - spin.y * vel.x;
@@ -132,8 +138,84 @@ export function computeAerodynamicAcceleration(vel: Vec3, spin: Vec3): Vec3 {
 }
 
 /**
+ * Lightweight ballistic rollout used internally to refine outgoing shot velocity
+ * against real quadratic air drag and Magnus spin curvature so every shot lands
+ * accurately where aimed instead of falling short into the net or sailing long.
+ */
+function simulateLandingPoint(
+  startPos: Vec3,
+  vel: Vec3,
+  spin: Vec3,
+): { landX: number; landZ: number; minNetClearance: number; hitNet: boolean } {
+  let x = startPos.x;
+  let y = startPos.y;
+  let z = startPos.z;
+  let vx = vel.x;
+  let vy = vel.y;
+  let vz = vel.z;
+  let sx = spin.x;
+  let sy = spin.y;
+  const sz = spin.z;
+
+  const h = 0.008;
+  const surfaceY = TABLE_CONSTANTS.HEIGHT + TABLE_CONSTANTS.BALL_RADIUS;
+  let minNetClearance = 99;
+  let hitNet = false;
+
+  for (let step = 0; step < 190; step++) {
+    const prevY = y;
+    const prevZ = z;
+    const speed = Math.hypot(vx, vy, vz);
+    const drag = -TABLE_CONSTANTS.AIR_DRAG * speed;
+    const mScale = TABLE_CONSTANTS.MAGNUS_COEFF;
+
+    const ax = drag * vx + (sy * vz - sz * vy) * mScale;
+    const ay = -TABLE_CONSTANTS.GRAVITY + drag * vy + (sz * vx - sx * vz) * mScale;
+    const az = drag * vz + (sx * vy - sy * vx) * mScale;
+
+    vx += ax * h;
+    vy += ay * h;
+    vz += az * h;
+
+    const decay = Math.exp(-TABLE_CONSTANTS.SPIN_DECAY_AIR * h);
+    sx *= decay;
+    sy *= decay;
+
+    x += vx * h;
+    y += vy * h;
+    z += vz * h;
+
+    // Net crossing check
+    if ((prevZ > 0 && z <= 0) || (prevZ < 0 && z >= 0)) {
+      const t = Math.abs(prevZ) / Math.max(0.0001, Math.abs(z - prevZ));
+      const yNet = prevY + (y - prevY) * t;
+      minNetClearance = yNet - (TABLE_CONSTANTS.NET_TOP_Y + TABLE_CONSTANTS.BALL_RADIUS);
+      if (minNetClearance < 0.015) {
+        hitNet = true;
+      }
+    }
+
+    // Table plane crossing on descent
+    if (prevY >= surfaceY && y <= surfaceY && vy < 0) {
+      const t = (prevY - surfaceY) / Math.max(0.0001, prevY - y);
+      return {
+        landX: x - vx * h * (1 - t),
+        landZ: z - vz * h * (1 - t),
+        minNetClearance,
+        hitNet,
+      };
+    }
+
+    if (y < TABLE_CONSTANTS.FLOOR_Y) break;
+  }
+
+  return { landX: x, landZ: z, minNetClearance, hitNet };
+}
+
+/**
  * Resolves a swept paddle strike on the ball and produces realistic outgoing velocity & spin.
- * Includes subtle, physically plausible table-targeting assist for ergonomic 1st-person desktop/VR play.
+ * Uses drag- and Magnus-compensated ballistic refinement so blocks, loops, chops, and angled
+ * drives feel crisp, responsive, and physically faithful across both mouse and 6-DoF Quest VR.
  */
 export function applyPaddleStrike(
   ball: BallPhysicsState,
@@ -145,90 +227,133 @@ export function applyPaddleStrike(
   const isPlayer = paddle.side === 'player';
   const forwardZ = isPlayer ? -1 : 1;
 
-  // Base incoming speed + paddle stroke velocity
   const pvx = paddle.vel.x;
   const pvy = paddle.vel.y;
   const pvz = paddle.vel.z;
 
   // Forward drive energy from paddle movement + optional click/trigger swing boost
-  const rawForwardSpeed = Math.max(0, pvz * forwardZ) + swingBoost * 2.2;
+  const rawForwardSpeed = Math.max(0, pvz * forwardZ) + swingBoost * 2.35;
   const incomingSpeedZ = Math.abs(ball.vel.z);
 
-  // Calibrated realistic table tennis shot speed (3.2 m/s gentle touch up to 11.5 m/s power loop)
+  // Calibrated realistic table tennis shot speed (3.4 m/s touch block up to 10.8 m/s power loop)
+  const baseSpeed =
+    spinIntent === 'slice'
+      ? 3.45 + rawForwardSpeed * 0.55 + incomingSpeedZ * 0.14
+      : 3.65 + rawForwardSpeed * 0.82 + incomingSpeedZ * 0.24;
+
   const targetForwardSpeed = Math.min(
-    11.4,
-    Math.max(3.35, 3.6 + rawForwardSpeed * 0.85 + incomingSpeedZ * 0.24) * paddle.speedFactor,
+    10.8,
+    Math.max(3.4, baseSpeed) * paddle.speedFactor,
   );
 
-  // Target landing depth on opponent half so normal returns clear the net cleanly and land realistically
-  const powerNorm = Math.min(1, Math.max(0, (targetForwardSpeed - 3.35) / 7.5));
-  const targetZ = isPlayer
-    ? -(0.48 + powerNorm * 0.72) // Opponent table half (-0.48m to -1.20m)
-    : 0.48 + powerNorm * 0.72; // Player table half (+0.48m to +1.20m)
+  // Target landing depth on opponent half: soft blocks drop short (-0.52m), power loops drive deep (-1.18m)
+  const powerNorm = Math.min(1, Math.max(0, (targetForwardSpeed - 3.4) / 7.2));
+  const depthMeters =
+    spinIntent === 'slice'
+      ? 0.56 + powerNorm * 0.46
+      : 0.54 + powerNorm * 0.64;
+  const targetZ = isPlayer ? -depthMeters : depthMeters;
 
-  // Lateral aim driven by paddle face angle + horizontal sweep + cursor aim bias
-  const lateralFromPaddle = pvx * 0.38 + paddle.normal.x * 2.8 + aimBiasX * 0.45;
+  // Lateral aim driven by paddle face angle + horizontal whip + cursor aim bias
+  const lateralFromPaddle = pvx * 0.34 + paddle.normal.x * 2.55 + aimBiasX * 0.58;
   const clampedTargetX = Math.max(
-    -TABLE_CONSTANTS.HALF_WIDTH * 0.92,
-    Math.min(TABLE_CONSTANTS.HALF_WIDTH * 0.92, ball.pos.x * 0.42 + lateralFromPaddle * 0.46),
+    -TABLE_CONSTANTS.HALF_WIDTH * 0.88,
+    Math.min(TABLE_CONSTANTS.HALF_WIDTH * 0.88, ball.pos.x * 0.36 + lateralFromPaddle * 0.48),
   );
 
-  // Compute spin imparted by tangential brush (vertical sweep -> topspin/backspin, lateral -> sidespin)
+  // Spin imparted by tangential brush (vertical sweep -> topspin/backspin, lateral -> sidespin)
   let topspinMag = 0; // positive = topspin along shot direction
   if (spinIntent === 'topspin') {
-    topspinMag = 85 + powerNorm * 75;
+    topspinMag = 88 + powerNorm * 78;
   } else if (spinIntent === 'slice') {
-    topspinMag = -(65 + powerNorm * 50);
+    topspinMag = -(68 + powerNorm * 52);
   } else {
-    // Natural brush from vertical paddle velocity
-    topspinMag = Math.max(-95, Math.min(130, pvy * 28 + powerNorm * 38));
+    topspinMag = Math.max(-90, Math.min(132, pvy * 28 + powerNorm * 42));
   }
   topspinMag *= paddle.spinFactor;
 
-  const sidespinMag = Math.max(-90, Math.min(90, pvx * 22 * paddle.spinFactor));
+  const sidespinMag = Math.max(-88, Math.min(88, (pvx * 22 + aimBiasX * 18) * paddle.spinFactor));
 
-  // Spin vector in world coordinates:
-  // When shooting toward -Z (player), topspin corresponds to spin.x < 0
-  // When shooting toward +Z (ai), topspin corresponds to spin.x > 0
   const spinX = isPlayer ? -topspinMag : topspinMag;
   const spinY = sidespinMag;
   const spinZ = 0;
 
-  // Solve ballistic arc so ball clears net (y > 0.95m at z=0) and lands near targetZ, accounting for Magnus vertical lift/dip
-  const distZ = Math.abs(targetZ - ball.pos.z);
-  const flightTime = Math.max(0.18, distZ / targetForwardSpeed);
+  // Keep ball at exact physical contact point — only nudge forward if ball actually penetrated behind paddle plane
+  const signedAhead = (ball.pos.z - paddle.pos.z) * forwardZ;
+  if (signedAhead < TABLE_CONSTANTS.BALL_RADIUS + 0.012) {
+    ball.pos.z = paddle.pos.z + forwardZ * (TABLE_CONSTANTS.BALL_RADIUS + 0.018);
+  }
+  // Keep contact height safely above tabletop surface
+  const minContactY = TABLE_CONSTANTS.HEIGHT + TABLE_CONSTANTS.BALL_RADIUS + 0.025;
+  if (ball.pos.y < minContactY) {
+    ball.pos.y = minContactY;
+  }
 
-  // Effective gravity including Magnus vertical acceleration estimate
-  const magnusAyEst = -spinX * (forwardZ * targetForwardSpeed) * TABLE_CONSTANTS.MAGNUS_COEFF;
-  const effGravity = Math.max(3.5, TABLE_CONSTANTS.GRAVITY - magnusAyEst);
+  // Initial analytic velocity estimate compensated for average quadratic air drag
+  const distZ = Math.max(0.4, Math.abs(targetZ - ball.pos.z));
+  const avgDragSlowdown = 1 / (1 + TABLE_CONSTANTS.AIR_DRAG * targetForwardSpeed * 0.18);
+  const flightTime = Math.max(0.16, distZ / (targetForwardSpeed * avgDragSlowdown));
 
-  // Required vertical velocity to hit table surface at targetZ after flightTime
+  const magnusAyEst = -spinX * (forwardZ * targetForwardSpeed * avgDragSlowdown) * TABLE_CONSTANTS.MAGNUS_COEFF;
+  const effGravity = Math.max(3.6, TABLE_CONSTANTS.GRAVITY - magnusAyEst);
+
   const deltaY = TABLE_CONSTANTS.HEIGHT + TABLE_CONSTANTS.BALL_RADIUS - ball.pos.y;
   let vy = (deltaY + 0.5 * effGravity * flightTime * flightTime) / flightTime;
 
-  // Ensure clearance over net if ball is starting low
-  const timeToNet = Math.abs(0 - ball.pos.z) / targetForwardSpeed;
+  // Enforce clean net clearance on initial estimate
+  const timeToNet = Math.abs(0 - ball.pos.z) / Math.max(1.5, targetForwardSpeed * 0.94);
+  const desiredNetClear =
+    TABLE_CONSTANTS.NET_TOP_Y +
+    TABLE_CONSTANTS.BALL_RADIUS +
+    (spinIntent === 'slice' ? 0.075 : 0.062);
   if (timeToNet > 0.02 && timeToNet < flightTime) {
     const yAtNet = ball.pos.y + vy * timeToNet - 0.5 * effGravity * timeToNet * timeToNet;
-    const desiredNetClearance = TABLE_CONSTANTS.NET_TOP_Y + 0.055 + (spinIntent === 'slice' ? 0.04 : 0);
-    if (yAtNet < desiredNetClearance) {
-      vy += (desiredNetClearance - yAtNet) / timeToNet;
+    if (yAtNet < desiredNetClear) {
+      vy += (desiredNetClear - yAtNet) / timeToNet;
     }
   }
 
-  // Subtle realistic error only on extreme awkward reach or huge swing
-  const vx = (clampedTargetX - ball.pos.x) / flightTime;
-  const vz = forwardZ * targetForwardSpeed;
+  let vx = (clampedTargetX - ball.pos.x) / flightTime;
+  let vz = forwardZ * targetForwardSpeed;
+  vy = Math.max(0.32, Math.min(5.2, vy));
+
+  const spinVec: Vec3 = { x: spinX, y: spinY, z: spinZ };
+
+  // 3-iteration physics-exact refinement against true drag + Magnus rollout
+  // Guarantees crisp net clearance and pinpoint depth/lateral targeting!
+  for (let iter = 0; iter < 3; iter++) {
+    const sim = simulateLandingPoint(ball.pos, { x: vx, y: vy, z: vz }, spinVec);
+    const errZ = (sim.landZ - targetZ) * forwardZ; // positive = overshot too deep, negative = fell short
+    const errX = sim.landX - clampedTargetX;
+
+    if (sim.hitNet || sim.minNetClearance < 0.032) {
+      const liftNeeded = Math.max(0.035, 0.055 - sim.minNetClearance);
+      vy = Math.min(5.2, vy + liftNeeded / Math.max(0.09, timeToNet));
+    }
+
+    if (Math.abs(errZ) > 0.05) {
+      // Adjust forward speed slightly and vertical arc to nail target depth
+      const zCorrection = Math.max(-0.22, Math.min(0.22, -errZ * 0.38));
+      const newSpeedZ = Math.max(3.2, Math.min(11.4, Math.abs(vz) * (1 + zCorrection)));
+      vz = forwardZ * newSpeedZ;
+      if (errZ > 0.08 && sim.minNetClearance > 0.07) {
+        vy = Math.max(0.32, vy - Math.min(0.45, errZ * 0.48));
+      } else if (errZ < -0.08) {
+        vy = Math.min(5.2, vy + Math.min(0.45, -errZ * 0.42));
+      }
+    }
+
+    if (Math.abs(errX) > 0.04) {
+      vx -= (errX / Math.max(0.2, flightTime)) * 0.65;
+    }
+  }
 
   ball.vel.x = vx;
-  ball.vel.y = Math.max(0.35, Math.min(5.6, vy));
+  ball.vel.y = vy;
   ball.vel.z = vz;
   ball.spin.x = spinX;
   ball.spin.y = spinY;
   ball.spin.z = spinZ;
-
-  // Push ball slightly ahead of paddle face to avoid double-triggering
-  ball.pos.z = paddle.pos.z + forwardZ * (TABLE_CONSTANTS.BALL_RADIUS + 0.028);
 
   ball.lastHitBy = paddle.side;
   ball.bouncesPlayerSide = 0;
@@ -240,7 +365,7 @@ export function applyPaddleStrike(
   return {
     type: isPlayer ? 'paddle_hit_player' : 'paddle_hit_ai',
     pos: { ...ball.pos },
-    intensity: Math.min(1, Math.max(0.25, targetForwardSpeed / 10.5)),
+    intensity: Math.min(1, Math.max(0.25, Math.abs(vz) / 10.2)),
     speedKmh: ball.speedKmh,
     spinRpm: computeSpinRpm(ball.spin),
   };
@@ -248,39 +373,46 @@ export function applyPaddleStrike(
 
 /**
  * Creates a physically valid serve trajectory from either player or AI.
- * Bounces on server's own side first, clears the net, and lands on receiver's half.
+ * Bounces on server's own side first, clears the net cleanly, and lands in receiver's hitting zone.
  */
 export function launchServe(
   ball: BallPhysicsState,
   server: HitSide,
   aimX = 0,
   spinType: 'normal' | 'topspin' | 'slice' = 'normal',
+  customStartX?: number,
 ): PhysicsEvent {
   const isPlayer = server === 'player';
   const forwardZ = isPlayer ? -1 : 1;
 
-  const startX = isPlayer ? 0.24 : -0.24;
-  const startY = TABLE_CONSTANTS.HEIGHT + 0.24;
+  const startX =
+    customStartX !== undefined
+      ? Math.max(-0.62, Math.min(0.62, customStartX))
+      : isPlayer
+        ? 0.22
+        : -0.22;
+  const startY = TABLE_CONSTANTS.HEIGHT + 0.25;
   const startZ = isPlayer ? TABLE_CONSTANTS.HALF_LENGTH + 0.14 : -(TABLE_CONSTANTS.HALF_LENGTH + 0.14);
 
   ball.pos.x = startX;
   ball.pos.y = startY;
   ball.pos.z = startZ;
 
-  // Serve bounces around 0.72m from net on server's side, then travels across net
-  const forwardSpeed = 4.15;
-  const clampedAim = Math.max(-0.52, Math.min(0.52, aimX));
-  const vx = (clampedAim - startX) * 1.15;
-  const vy = -1.65; // Downward strike so it bounces on server's half first!
+  // Calibrated serve speed & downward launch so it bounces solidly ~0.72m from net on server's half,
+  // clears the net comfortably, and lands nicely on receiver's table half.
+  const forwardSpeed = spinType === 'topspin' ? 4.35 : spinType === 'slice' ? 4.05 : 4.2;
+  const clampedAim = Math.max(-0.54, Math.min(0.54, aimX));
+  const vx = (clampedAim - startX) * 1.12;
+  const vy = spinType === 'slice' ? -1.78 : -1.7;
   const vz = forwardZ * forwardSpeed;
 
   ball.vel.x = vx;
   ball.vel.y = vy;
   ball.vel.z = vz;
 
-  const spinMag = spinType === 'topspin' ? 62 : spinType === 'slice' ? -55 : 28;
+  const spinMag = spinType === 'topspin' ? 58 : spinType === 'slice' ? -48 : 26;
   ball.spin.x = isPlayer ? -spinMag : spinMag;
-  ball.spin.y = (clampedAim - startX) * 35;
+  ball.spin.y = (clampedAim - startX) * 32;
   ball.spin.z = 0;
 
   ball.active = true;
@@ -301,14 +433,15 @@ export function launchServe(
 }
 
 /**
- * Steps ball physics forward with sub-stepping for accurate fast-ball collision detection.
+ * Steps ball physics forward with 12-substep continuous swept paddle & table collision.
+ * Interpolates both ball and paddle across substeps so high-speed smashes never tunnel.
  */
 export function stepBallPhysics(
   ball: BallPhysicsState,
   dt: number,
   playerPaddle?: PaddleKinematicState | null,
   aiPaddle?: PaddleKinematicState | null,
-  substeps = 10,
+  substeps = 12,
 ): PhysicsEvent[] {
   const events: PhysicsEvent[] = [];
   if (!ball.active || dt <= 0) return events;
@@ -319,6 +452,9 @@ export function stepBallPhysics(
   let aiHitCooldown = 0;
 
   for (let i = 0; i < substeps; i++) {
+    const t0 = i / substeps;
+    const t1 = (i + 1) / substeps;
+
     const prevX = ball.pos.x;
     const prevY = ball.pos.y;
     const prevZ = ball.pos.z;
@@ -346,18 +482,17 @@ export function stepBallPhysics(
       ball.pos.y <= tableSurfaceY &&
       ball.vel.y < 0
     ) {
-      const withinX = Math.abs(ball.pos.x) <= TABLE_CONSTANTS.HALF_WIDTH + r * 0.7;
-      const withinZ = Math.abs(ball.pos.z) <= TABLE_CONSTANTS.HALF_LENGTH + r * 0.7;
+      const withinX = Math.abs(ball.pos.x) <= TABLE_CONSTANTS.HALF_WIDTH + r * 0.75;
+      const withinZ = Math.abs(ball.pos.z) <= TABLE_CONSTANTS.HALF_LENGTH + r * 0.75;
 
       if (withinX && withinZ) {
         ball.pos.y = tableSurfaceY;
         const impactVy = Math.abs(ball.vel.y);
         ball.vel.y = impactVy * TABLE_CONSTANTS.TABLE_RESTITUTION;
 
-        // Tangential spin-velocity coupling on bounce:
-        // Topspin kicks the ball forward; backspin checks/slows it; sidespin kicks sideways.
+        // Tangential spin-velocity coupling on bounce
         const mu = TABLE_CONSTANTS.TABLE_FRICTION;
-        const kickZ = -ball.spin.x * r * mu * 1.4;
+        const kickZ = -ball.spin.x * r * mu * 1.35;
         const kickX = ball.spin.y * r * mu * 0.75;
         ball.vel.z += kickZ;
         ball.vel.x += kickX;
@@ -408,9 +543,9 @@ export function stepBallPhysics(
         ball.touchedNetThisShot = true;
         if (yAtNet >= TABLE_CONSTANTS.NET_TOP_Y - 0.028) {
           // Net cord clip! Ball pops slightly up and slows down dramatically
-          ball.vel.z *= 0.56;
+          ball.vel.z *= 0.58;
           ball.vel.x *= 0.72;
-          ball.vel.y = Math.max(1.1, Math.abs(ball.vel.y) * 0.5 + 0.9);
+          ball.vel.y = Math.max(1.15, Math.abs(ball.vel.y) * 0.5 + 0.92);
           ball.pos.y = TABLE_CONSTANTS.NET_TOP_Y + r + 0.005;
           events.push({
             type: 'net_clip',
@@ -436,47 +571,86 @@ export function stepBallPhysics(
       }
     }
 
-    // 3. Player Paddle Swept Collision (only when ball is moving toward player and hasn't just been hit by player)
+    // 3. Player Paddle Continuous Swept Collision
+    // Allow natural contact once ball has bounced on player's side OR passed the baseline (prevents accidental mid-table pre-bounce blocks)
     if (
       playerPaddle &&
       playerHitCooldown <= 0 &&
       ball.lastHitBy !== 'player' &&
-      ball.vel.z > 0.2
+      ball.vel.z > 0.15 &&
+      (ball.bouncesPlayerSide >= 1 || ball.pos.z > TABLE_CONSTANTS.HALF_LENGTH + 0.06)
     ) {
-      const dx = ball.pos.x - playerPaddle.pos.x;
-      const dy = ball.pos.y - playerPaddle.pos.y;
-      const dz = ball.pos.z - playerPaddle.pos.z;
-      const radialDist = Math.hypot(dx, dy);
-      const crossedPlane =
-        (prevZ <= playerPaddle.pos.z + 0.06 && ball.pos.z >= playerPaddle.pos.z - 0.06) ||
-        Math.abs(dz) <= 0.075;
+      const p0x = playerPaddle.prevPos.x + (playerPaddle.pos.x - playerPaddle.prevPos.x) * t0;
+      const p0y = playerPaddle.prevPos.y + (playerPaddle.pos.y - playerPaddle.prevPos.y) * t0;
+      const p0z = playerPaddle.prevPos.z + (playerPaddle.pos.z - playerPaddle.prevPos.z) * t0;
+      const p1x = playerPaddle.prevPos.x + (playerPaddle.pos.x - playerPaddle.prevPos.x) * t1;
+      const p1y = playerPaddle.prevPos.y + (playerPaddle.pos.y - playerPaddle.prevPos.y) * t1;
+      const p1z = playerPaddle.prevPos.z + (playerPaddle.pos.z - playerPaddle.prevPos.z) * t1;
 
-      if (crossedPlane && radialDist <= playerPaddle.radius + r + 0.045) {
-        const hitEvt = applyPaddleStrike(ball, playerPaddle);
-        events.push(hitEvt);
-        playerHitCooldown = 0.12;
+      // Relative Z before and after substep (zero tunneling even when both ball & paddle move rapidly)
+      const relZ0 = prevZ - p0z;
+      const relZ1 = ball.pos.z - p1z;
+      const thickness = r + 0.042;
+      const crossedPlane =
+        (relZ0 <= thickness && relZ1 >= -thickness) ||
+        (relZ0 >= -thickness && relZ1 <= thickness) ||
+        Math.abs(relZ1) <= thickness;
+
+      if (crossedPlane) {
+        // Interpolate closest moment to Z=0 plane within substep
+        const denom = relZ1 - relZ0;
+        const alpha = Math.abs(denom) > 0.0001 ? Math.max(0, Math.min(1, -relZ0 / denom)) : 0.5;
+        const bx = prevX + (ball.pos.x - prevX) * alpha;
+        const by = prevY + (ball.pos.y - prevY) * alpha;
+        const px = p0x + (p1x - p0x) * alpha;
+        const py = p0y + (p1y - p0y) * alpha;
+        const radialDist = Math.hypot(bx - px, by - py);
+
+        if (radialDist <= playerPaddle.radius + r + 0.055) {
+          const hitEvt = applyPaddleStrike(ball, playerPaddle);
+          events.push(hitEvt);
+          playerHitCooldown = 0.14;
+        }
       }
     }
 
-    // 4. AI Paddle Collision (when ball is moving toward AI)
+    // 4. AI Paddle Continuous Swept Collision (optional direct mode)
     if (
       aiPaddle &&
       aiHitCooldown <= 0 &&
       ball.lastHitBy !== 'ai' &&
-      ball.vel.z < -0.2
+      ball.vel.z < -0.15 &&
+      (ball.bouncesAiSide >= 1 || ball.pos.z < -(TABLE_CONSTANTS.HALF_LENGTH + 0.06))
     ) {
-      const dx = ball.pos.x - aiPaddle.pos.x;
-      const dy = ball.pos.y - aiPaddle.pos.y;
-      const dz = ball.pos.z - aiPaddle.pos.z;
-      const radialDist = Math.hypot(dx, dy);
-      const crossedPlane =
-        (prevZ >= aiPaddle.pos.z - 0.06 && ball.pos.z <= aiPaddle.pos.z + 0.06) ||
-        Math.abs(dz) <= 0.075;
+      const p0x = aiPaddle.prevPos.x + (aiPaddle.pos.x - aiPaddle.prevPos.x) * t0;
+      const p0y = aiPaddle.prevPos.y + (aiPaddle.pos.y - aiPaddle.prevPos.y) * t0;
+      const p0z = aiPaddle.prevPos.z + (aiPaddle.pos.z - aiPaddle.prevPos.z) * t0;
+      const p1x = aiPaddle.prevPos.x + (aiPaddle.pos.x - aiPaddle.prevPos.x) * t1;
+      const p1y = aiPaddle.prevPos.y + (aiPaddle.pos.y - aiPaddle.prevPos.y) * t1;
+      const p1z = aiPaddle.prevPos.z + (aiPaddle.pos.z - aiPaddle.prevPos.z) * t1;
 
-      if (crossedPlane && radialDist <= aiPaddle.radius + r + 0.03) {
-        const hitEvt = applyPaddleStrike(ball, aiPaddle);
-        events.push(hitEvt);
-        aiHitCooldown = 0.12;
+      const relZ0 = prevZ - p0z;
+      const relZ1 = ball.pos.z - p1z;
+      const thickness = r + 0.04;
+      const crossedPlane =
+        (relZ0 >= -thickness && relZ1 <= thickness) ||
+        (relZ0 <= thickness && relZ1 >= -thickness) ||
+        Math.abs(relZ1) <= thickness;
+
+      if (crossedPlane) {
+        const denom = relZ1 - relZ0;
+        const alpha = Math.abs(denom) > 0.0001 ? Math.max(0, Math.min(1, -relZ0 / denom)) : 0.5;
+        const bx = prevX + (ball.pos.x - prevX) * alpha;
+        const by = prevY + (ball.pos.y - prevY) * alpha;
+        const px = p0x + (p1x - p0x) * alpha;
+        const py = p0y + (p1y - p0y) * alpha;
+        const radialDist = Math.hypot(bx - px, by - py);
+
+        if (radialDist <= aiPaddle.radius + r + 0.035) {
+          const hitEvt = applyPaddleStrike(ball, aiPaddle);
+          events.push(hitEvt);
+          aiHitCooldown = 0.14;
+        }
       }
     }
 
@@ -547,4 +721,86 @@ export function predictBallAtZ(ball: BallPhysicsState, targetZ: number, maxTime 
     }
   }
   return { ...sim.pos };
+}
+
+/**
+ * Predicts the next table bounce on a given side (`'player'` or `'ai'`) AND the ideal
+ * post-bounce contact apex where the paddle naturally meets the ball (near peak of rebound
+ * or comfortable baseline depth). Powers both the diegetic bounce target ring and adaptive
+ * depth-reach / AI intercept footwork.
+ */
+export function predictSideBounceAndIntercept(
+  ball: BallPhysicsState,
+  targetSide: HitSide,
+  maxTime = 1.6,
+): BouncePrediction | null {
+  if (!ball.active) return null;
+  const expectsPositiveZ = targetSide === 'player';
+  if (expectsPositiveZ && ball.vel.z <= 0.05) return null;
+  if (!expectsPositiveZ && ball.vel.z >= -0.05) return null;
+
+  const sim: BallPhysicsState = {
+    ...ball,
+    pos: { ...ball.pos },
+    vel: { ...ball.vel },
+    spin: { ...ball.spin },
+  };
+
+  const alreadyBounced = expectsPositiveZ ? sim.bouncesPlayerSide >= 1 : sim.bouncesAiSide >= 1;
+  let bouncePos: Vec3 | null = alreadyBounced ? { ...sim.pos, y: TABLE_CONSTANTS.HEIGHT } : null;
+  let timeToBounce = alreadyBounced ? 0 : -1;
+
+  const dt = 0.01;
+  let elapsed = 0;
+  let bestContact: Vec3 | null = null;
+  let bestContactTime = 0;
+  let prevVy = sim.vel.y;
+
+  while (elapsed < maxTime) {
+    const evs = stepBallPhysics(sim, dt, null, null, 2);
+    elapsed += dt;
+
+    if (!bouncePos) {
+      for (const ev of evs) {
+        if (
+          (expectsPositiveZ && (ev.type === 'table_bounce_player' || (ev.type === 'table_edge' && ev.pos.z >= 0))) ||
+          (!expectsPositiveZ && (ev.type === 'table_bounce_ai' || (ev.type === 'table_edge' && ev.pos.z < 0)))
+        ) {
+          bouncePos = { ...ev.pos };
+          timeToBounce = elapsed;
+          break;
+        }
+      }
+    } else {
+      const absZ = Math.abs(sim.pos.z);
+      // Ideal contact is right past the apex OR as it reaches the hitting zone past the baseline
+      const reachedBaseline = absZ >= TABLE_CONSTANTS.HALF_LENGTH + 0.14;
+      const reachedApex = prevVy > 0 && sim.vel.y <= 0 && absZ >= 0.85;
+      const aboutToDoubleBounce = sim.pos.y <= TABLE_CONSTANTS.HEIGHT + 0.09 && sim.vel.y < 0;
+
+      if (reachedBaseline || reachedApex || aboutToDoubleBounce) {
+        bestContact = { ...sim.pos };
+        bestContactTime = elapsed;
+        break;
+      }
+    }
+
+    prevVy = sim.vel.y;
+    if (!sim.active || sim.pos.y <= TABLE_CONSTANTS.FLOOR_Y + TABLE_CONSTANTS.BALL_RADIUS + 0.01) {
+      break;
+    }
+  }
+
+  if (!bouncePos) return null;
+  if (!bestContact) {
+    bestContact = { ...sim.pos };
+    bestContactTime = elapsed;
+  }
+
+  return {
+    bouncePos,
+    contactPos: bestContact,
+    timeToBounce,
+    timeToContact: bestContactTime,
+  };
 }
